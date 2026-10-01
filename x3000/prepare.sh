@@ -11,7 +11,7 @@
 #            quectel-5g-tools, adb, LuCI bundle) but no internal CA,
 #            no internal feed key, no telegraf push.
 #
-# Usage:  x3000/prepare.sh [private|public]
+# Usage:  x3000/prepare.sh [private|public] [--release <tag>]
 #
 # What it does, idempotently:
 #   1. Clones the custom package repos listed in x3000/custom-feeds.txt
@@ -22,32 +22,56 @@
 #      /feeds.conf's `src-link custom` references.
 #   3. Copies x3000/feeds.conf -> /feeds.conf so OpenWrt's `feeds update`
 #      sees the standard 25.12 feeds plus our custom symlinks.
-#   4. Composes /.config from x3000/config.common + x3000/config.<variant>
-#      and runs `make defconfig` to expand it into a full config tree.
-#   5. Wipes /files/ and rebuilds it from x3000/files-common/ +
+#   4. Wipes /files/ and rebuilds it from x3000/files-common/ +
 #      x3000/files-<variant>/, so swapping variants leaves no stale
 #      overlay files behind.
-#   6. Records the active variant in /.x3000-variant for build.sh and
+#   5. Records the active variant in /.x3000-variant for build.sh and
 #      sanity checks.
-#   7. Runs `./scripts/feeds update -a && ./scripts/feeds install -a` so
+#   6. Runs `./scripts/feeds update -a && ./scripts/feeds install -a` so
 #      every Makefile is symlinked into package/feeds/.
-#   8. Applies x3000/patches/*.patch against feed-side files (modemmanager
+#   7. Applies x3000/patches/*.patch against feed-side files (modemmanager
 #      tty hotplug etc.).
+#   8. Composes /.config from x3000/config.common + x3000/config.<variant>
+#      and runs `make defconfig` to expand it into a full config tree.
+#      Last, so that every package selected there is installed by then.
+#   9. Release mode only (--release <tag>, used by x3000/release.sh via
+#      build.sh): before anything else, refuses to run without the feed
+#      signing key (private-key.pem, which every shipped image trusts);
+#      then (public) refuses the gitignored *.public.local overlays, which
+#      the pushed commit does not contain; then writes
+#      files/etc/apk/repositories.d/x3000feed.list pointing the image at
+#      the public apk feed for <tag>. See "Cutting a release" in
+#      x3000/README.md.
 
 set -euo pipefail
+shopt -s inherit_errexit
 
-VARIANT="${1:-private}"
-case "$VARIANT" in
-    private|public) ;;
-    *)
-        echo "usage: $0 [private|public]" >&2
-        echo "  unknown variant: $VARIANT" >&2
-        exit 2
-        ;;
-esac
+VARIANT="private"
+RELEASE_TAG=""
+
+usage() {
+    echo "usage: $0 [private|public] [--release <tag>]" >&2
+    exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        private|public) VARIANT="$1"; shift ;;
+        --release)
+            [[ $# -ge 2 ]] || usage
+            RELEASE_TAG="$2"
+            shift 2
+            ;;
+        *)
+            echo "  unknown argument: $1" >&2
+            usage
+            ;;
+    esac
+done
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+source "$ROOT/x3000/lib/feed.sh"
 DEPS="$ROOT/.build-deps"
 LOCAL="$ROOT/feeds-local"
 FEEDS_LIST="$ROOT/x3000/custom-feeds.txt"
@@ -60,7 +84,17 @@ FILES_COMMON="$ROOT/x3000/files-common"
 FILES_VARIANT="$ROOT/x3000/files-$VARIANT"
 VARIANT_MARKER="$ROOT/.x3000-variant"
 
-echo "==> Preparing X3000 build tree (variant=$VARIANT)"
+if [[ -n "$RELEASE_TAG" ]]; then
+    feed_check_tag "$RELEASE_TAG"
+    # First thing, before any clone or config: without the key, make
+    # would mint a new one (package/Makefile) and sign the release with it.
+    feed_check_key "$ROOT"
+    if [[ "$VARIANT" == public ]]; then
+        feed_check_public_overlays "$ROOT"
+    fi
+fi
+
+echo "==> Preparing X3000 build tree (variant=$VARIANT${RELEASE_TAG:+, release=$RELEASE_TAG})"
 
 mkdir -p "$DEPS" "$LOCAL"
 
@@ -80,18 +114,10 @@ done
 echo "==> Refreshing custom package repos"
 
 process_feed_list() {
-    local list="$1"
-    while IFS= read -r raw_line; do
-        line="${raw_line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"   # ltrim
-        line="${line%"${line##*[![:space:]]}"}"   # rtrim
-        [[ -z "$line" ]] && continue
-
-        read -r name url ref subdir <<< "$line"
-        [[ -z "${subdir:-}" ]] && {
-            echo "malformed line in $list: $raw_line" >&2
-            exit 1
-        }
+    local list="$1" entries name url ref subdir repo_basename clone_dir src_dir link
+    entries="$(feed_list_entries "$list")"
+    while read -r name url ref subdir; do
+        [[ -z "$name" ]] && continue
 
         # Derive a stable directory name from the URL so multiple feeds backed
         # by the same repo (e.g. android-tools + brotli, both inside
@@ -123,7 +149,7 @@ process_feed_list() {
         fi
         ln -s "$src_dir" "$link"
         echo "  feeds-local/$name -> $src_dir"
-    done < "$list"
+    done <<< "$entries"
 }
 
 process_feed_list "$FEEDS_LIST"
@@ -147,26 +173,6 @@ echo "==> Installing feeds.conf"
 sed "s|^src-link custom feeds-local\$|src-link custom $LOCAL|" \
     "$FEEDS_CONF_SRC" > "$ROOT/feeds.conf"
 
-# --- Compose .config from common + variant --------------------------------
-
-echo "==> Composing .config from config.common + config.$VARIANT$([ -f "$CONFIG_VARIANT_LOCAL" ] && echo " + config.$VARIANT.local")"
-{
-    cat "$CONFIG_COMMON"
-    echo
-    echo "# --- variant: $VARIANT ---"
-    cat "$CONFIG_VARIANT"
-    # Per-builder additions: x3000/config.<variant>.local is a gitignored
-    # slot for CONFIG_PACKAGE_… selections specific to your private build
-    # (e.g. private packages from custom-feeds.<variant>.local, or extra
-    # tooling you don't want in the public image).
-    if [[ -f "$CONFIG_VARIANT_LOCAL" ]]; then
-        echo
-        echo "# --- variant: $VARIANT.local ---"
-        cat "$CONFIG_VARIANT_LOCAL"
-    fi
-} > "$ROOT/.config"
-make defconfig FORCE=1 >/dev/null
-
 # --- Compose files/ overlay from files-common + files-<variant> ----------
 
 echo "==> Composing files/ from files-common + files-$VARIANT"
@@ -178,6 +184,14 @@ mkdir -p "$ROOT/files"
 # (uci-defaults scripts must stay executable).
 rsync -a --exclude='.gitkeep' "$FILES_COMMON"/ "$ROOT/files/"
 rsync -a --exclude='.gitkeep' "$FILES_VARIANT"/ "$ROOT/files/"
+
+if [[ -n "$RELEASE_TAG" ]]; then
+    # A dedicated file, so users keep ownership of customfeeds.list and a
+    # private overlay's own feed list does not collide with it.
+    echo "==> Pointing the image at the public apk feed for $RELEASE_TAG"
+    mkdir -p "$ROOT/files/etc/apk/repositories.d"
+    feed_repo_list "$RELEASE_TAG" > "$ROOT/files/etc/apk/repositories.d/$FEED_LIST_NAME"
+fi
 
 # --- Record the variant ---------------------------------------------------
 
@@ -235,6 +249,30 @@ if [[ -d "$PATCH_DIR" ]]; then
         fi
     done
 fi
+
+# --- Compose .config from common + variant --------------------------------
+#
+# After `feeds install`: defconfig silently drops every CONFIG_PACKAGE_ it
+# cannot find in package/, so composing it earlier lost any package newly
+# added to custom-feeds.txt on the first run.
+
+echo "==> Composing .config from config.common + config.$VARIANT$([ -f "$CONFIG_VARIANT_LOCAL" ] && echo " + config.$VARIANT.local")"
+{
+    cat "$CONFIG_COMMON"
+    echo
+    echo "# --- variant: $VARIANT ---"
+    cat "$CONFIG_VARIANT"
+    # Per-builder additions: x3000/config.<variant>.local is a gitignored
+    # slot for CONFIG_PACKAGE_… selections specific to your private build
+    # (e.g. private packages from custom-feeds.<variant>.local, or extra
+    # tooling you don't want in the public image).
+    if [[ -f "$CONFIG_VARIANT_LOCAL" ]]; then
+        echo
+        echo "# --- variant: $VARIANT.local ---"
+        cat "$CONFIG_VARIANT_LOCAL"
+    fi
+} > "$ROOT/.config"
+make defconfig FORCE=1 >/dev/null
 
 echo
 echo "Done. variant=$VARIANT"
