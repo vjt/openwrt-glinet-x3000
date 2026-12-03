@@ -410,10 +410,37 @@ A kernel change (new kernel version or kernel config) needs a new tag:
 `feed` refuses to refresh a tag whose kmods were published for another
 kernel.
 
-To ship a custom package fix without a release, bump its version and
-run `x3000/publish-feed.sh custom` (`--dry-run` to stop before
-publishing). It works on the newest tag in the feed's `TAGS` and needs
-that tag's GitHub release to exist.
+### Shipping a custom package fix without a release
+
+A fix to one of the packages in `x3000/custom-feeds.txt` (e.g.
+`quectel-5g-tools`) reaches every image already out there through the
+feed's `custom/`, no new tag needed:
+
+1. In the package repo: bump `PKG_VERSION` (published names are
+   immutable: the same name with new bytes is kept as published, so the
+   fix would never ship), commit, push to the branch
+   `custom-feeds.txt` pins (`master`/`main`), CI green.
+2. On the build host, from a clean tree pushed to its upstream branch,
+   the same environment as `release.sh`:
+
+       X3000_BUILD_CMD="docker exec -u builder -w /home/builder/openwrt <container> x3000/build.sh" \
+         FEED_TIMEOUT=3600 x3000/publish-feed.sh custom
+
+   It takes the newest tag in the feed's `TAGS` (its GitHub release must
+   exist), builds public in release mode for it (the packages are
+   cloned fresh from `custom-feeds.txt`), stages `custom/` over the
+   published gh-pages (`kmods/` and `TAGS` untouched), runs the canary
+   (the released image against the staged feed) on localhost,
+   publishes, waits for Pages and runs the canary again against the
+   live feed. `--dry-run` stops before publishing. `FEED_TIMEOUT`: a
+   Pages build can sit `queued` for more than the default 10 minutes.
+3. On each router: `apk update && apk upgrade <package>`; its
+   post-upgrade script restarts the daemons it ships (check them, e.g.
+   `logread | grep 5g-watchdog`). A package installed by hand with a
+   version (`apk add <package>=<version>`) is pinned in
+   `/etc/apk/world`, and `apk upgrade` silently keeps the old one:
+   `apk add <package>=<new version>`, then `apk add <package>` to drop
+   the pin. Not `apk add -u`: it upgrades the dependencies too.
 
 If `feed` fails after it published (step 6/7: the Pages wait or the live
 canary), re-run `x3000/release.sh feed <tag>`: it takes the refresh path
